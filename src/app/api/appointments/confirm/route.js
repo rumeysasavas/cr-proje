@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { NextResponse } from 'next/server';
-import { Resend } from 'resend';
+import nodemailer from 'nodemailer';
 import { createClient as createServerClient } from '@/lib/supabase/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 
@@ -47,17 +47,46 @@ function htmlResponse(title, message, isSuccess = true) {
   );
 }
 
+function getSignatureSecrets() {
+  const rawSecrets = [
+    process.env.CONFIRM_TOKEN_SECRET,
+    process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, ''),
+    process.env.RESEND_API_KEY,
+  ];
+  return [...new Set(rawSecrets.map((s) => s?.trim()).filter(Boolean))];
+}
+
 function verifyConfirmSignature(appointmentId, email, sig) {
-  const secret = process.env.RESEND_API_KEY || '';
-  if (!secret || !email || !sig) return false;
+  const secrets = getSignatureSecrets();
+  if (!secrets.length || !email || !sig) return false;
 
-  const expected = crypto
-    .createHmac('sha256', secret)
-    .update(`${appointmentId}:${email}`)
-    .digest('hex');
+  return secrets.some((secret) => {
+    const expected = crypto
+      .createHmac('sha256', secret)
+      .update(`${appointmentId}:${email}`)
+      .digest('hex');
 
-  if (expected.length !== sig.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(sig));
+    if (expected.length !== sig.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(sig));
+  });
+}
+
+function resolveFromAddress(gmailUser, rawFrom) {
+  const fallback = `C & R Studio <${gmailUser}>`;
+  if (!rawFrom || !rawFrom.trim()) return fallback;
+
+  const trimmed = rawFrom.trim();
+  const match = trimmed.match(/<([^>]+)>/);
+  const emailPart = match ? match[1].trim() : trimmed;
+
+  if (emailPart.toLowerCase() !== gmailUser.toLowerCase()) {
+    const displayName = match
+      ? trimmed.replace(/<[^>]+>/, '').replace(/^["']|["']$/g, '').trim()
+      : 'C & R Studio';
+    return `${displayName || 'C & R Studio'} <${gmailUser}>`;
+  }
+
+  return trimmed;
 }
 
 async function getAdminOrServerClient() {
@@ -114,13 +143,25 @@ async function resolveCustomerEmail({
 }
 
 async function sendCustomerConfirmedEmail({ email, appointment }) {
-  if (!email || !process.env.RESEND_API_KEY) {
+  const gmailUser = process.env.GMAIL_USER?.trim();
+  const gmailPass = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, '').trim();
+
+  if (!email || !gmailUser || !gmailPass) {
+    console.error('Onay maili için alıcı veya Gmail SMTP bilgileri eksik.');
     return false;
   }
 
-  const resend = new Resend(process.env.RESEND_API_KEY);
-  const from =
-    process.env.EMAIL_FROM || 'C & R Studio <onboarding@resend.dev>';
+  const transporter = nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port: 465,
+    secure: true,
+    auth: {
+      user: gmailUser,
+      pass: gmailPass,
+    },
+  });
+
+  const from = resolveFromAddress(gmailUser, process.env.EMAIL_FROM);
 
   const service = Array.isArray(appointment.services)
     ? appointment.services[0]
@@ -146,8 +187,8 @@ Süre: ${service?.duration_minutes ?? '-'} dakika
 Durum: Onaylandı
   `;
 
-  const { error } = await resend.emails.send(
-    {
+  try {
+    await transporter.sendMail({
       from,
       to: email,
       subject: 'C & R Studio - Randevunuz Onaylandı!',
@@ -165,18 +206,13 @@ Durum: Onaylandı
           </p>
         </div>
       `,
-    },
-    {
-      idempotencyKey: `customer-confirmed-${appointment.id}`,
-    }
-  );
+    });
 
-  if (error) {
+    return true;
+  } catch (error) {
     console.error('Müşteri onay maili hatası:', error);
     return false;
   }
-
-  return true;
 }
 
 export async function GET(request) {
@@ -257,7 +293,7 @@ export async function GET(request) {
 
   const emailNote = emailSent
     ? ' Müşteriye onaylandı e-postası da gönderildi.'
-    : ' (Müşteri e-posta bildirimi gönderilemedi; RESEND_API_KEY veya müşteri e-posta bilgisini kontrol edin.)';
+    : ' (Müşteri e-posta bildirimi gönderilemedi; Gmail SMTP ayarlarını veya müşteri e-posta bilgisini kontrol edin.)';
 
   return htmlResponse(
     'Randevu Onaylandı',
