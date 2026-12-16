@@ -2,7 +2,7 @@
 
 import { revalidatePath } from 'next/cache'
 import { redirect } from 'next/navigation'
-import { Resend } from 'resend'
+import nodemailer from 'nodemailer'
 import { createClient } from '@/lib/supabase/server'
 
 function escapeHtml(value: unknown) {
@@ -19,21 +19,60 @@ function escapeHtml(value: unknown) {
   )
 }
 
+function resolveFromAddress(gmailUser: string, rawFrom?: string) {
+  const fallback = `C & R Studio <${gmailUser}>`
+  if (!rawFrom || !rawFrom.trim()) return fallback
+
+  const trimmed = rawFrom.trim()
+  const match = trimmed.match(/<([^>]+)>/)
+  const emailPart = match ? match[1].trim() : trimmed
+
+  if (emailPart.toLowerCase() !== gmailUser.toLowerCase()) {
+    const displayName = match
+      ? trimmed.replace(/<[^>]+>/, '').replace(/^["']|["']$/g, '').trim()
+      : 'C & R Studio'
+    return `${displayName || 'C & R Studio'} <${gmailUser}>`
+  }
+
+  return trimmed
+}
+
+function resolveSiteUrl() {
+  const configured = process.env.NEXT_PUBLIC_SITE_URL?.trim()
+  if (configured) {
+    return configured.replace(/\/+$/, '')
+  }
+  return 'http://localhost:3000'
+}
+
 async function sendWelcomeEmail(email: string, fullName?: string) {
-  if (!process.env.RESEND_API_KEY) return
+  const gmailUser = process.env.GMAIL_USER?.trim()
+  const gmailPass = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, '').trim()
 
-  const resend = new Resend(process.env.RESEND_API_KEY)
-  const from =
-    process.env.EMAIL_FROM || 'C & R Studio <onboarding@resend.dev>'
-  const displayName = fullName?.trim()
-    ? escapeHtml(fullName.trim())
-    : 'Değerli Misafirimiz'
+  if (!email || !gmailUser || !gmailPass) {
+    console.error('Hoş geldiniz maili için alıcı veya Gmail SMTP bilgileri eksik.')
+    return
+  }
 
-  const { error } = await resend.emails.send({
+  const transporter = nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port: 465,
+    secure: true,
+    auth: {
+      user: gmailUser,
+      pass: gmailPass,
+    },
+  })
+
+  const from = resolveFromAddress(gmailUser, process.env.EMAIL_FROM)
+  const cleanName = fullName?.trim() || 'Değerli Misafirimiz'
+  const displayName = escapeHtml(cleanName)
+
+  await transporter.sendMail({
     from,
     to: email,
     subject: 'C & R Studio’ya Hoş Geldiniz!',
-    text: `Merhaba ${fullName?.trim() || 'Değerli Misafirimiz'},\n\nC & R Studio ailesine hoş geldiniz! Hesabınız başarıyla oluşturuldu. Artık dilediğiniz zaman randevu alabilir ve randevularınızı takip edebilirsiniz.\n\nC & R STUDIO`,
+    text: `Merhaba ${cleanName},\n\nC & R Studio ailesine hoş geldiniz! Hesabınız başarıyla oluşturuldu. Artık dilediğiniz zaman randevu alabilir ve randevularınızı takip edebilirsiniz.\n\nC & R STUDIO`,
     html: `
       <div style="background:#111;color:white;padding:30px;border-radius:15px;font-family:Arial,sans-serif;max-width:520px;">
         <h2 style="color:#f59e0b;margin-top:0;">C &amp; R STUDIO</h2>
@@ -50,10 +89,6 @@ async function sendWelcomeEmail(email: string, fullName?: string) {
       </div>
     `,
   })
-
-  if (error) {
-    console.error('Hoş geldiniz maili gönderilemedi:', error)
-  }
 }
 
 export async function login(formData: FormData) {
@@ -81,8 +116,7 @@ export async function signup(formData: FormData) {
   const password = formData.get('password') as string
   const fullName = (formData.get('full_name') as string) || ''
 
-  const siteUrl =
-    process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000'
+  const siteUrl = resolveSiteUrl()
 
   const { data, error } = await supabase.auth.signUp({
     email,
