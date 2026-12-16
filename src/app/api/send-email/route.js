@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { Resend } from 'resend';
+import nodemailer from 'nodemailer';
 import { createClient } from '@/lib/supabase/server';
 
 export const runtime = 'nodejs';
@@ -24,7 +24,11 @@ function resolveSiteUrl(request) {
 }
 
 function signConfirmParams(appointmentId, email) {
-  const secret = process.env.RESEND_API_KEY || '';
+  const secret =
+    process.env.CONFIRM_TOKEN_SECRET ||
+    process.env.GMAIL_APP_PASSWORD ||
+    process.env.RESEND_API_KEY ||
+    '';
   if (!secret) return '';
   return crypto
     .createHmac('sha256', secret)
@@ -43,6 +47,25 @@ function escapeHtml(value) {
       "'": '&#39;',
     })[char]
   );
+}
+
+function resolveFromAddress(gmailUser, rawFrom) {
+  const fallback = `C & R Studio <${gmailUser}>`;
+  if (!rawFrom || !rawFrom.trim()) return fallback;
+
+  const trimmed = rawFrom.trim();
+  const match = trimmed.match(/<([^>]+)>/);
+  const emailPart = match ? match[1].trim() : trimmed;
+
+  // Gmail SMTP çoğu zaman farklı bir domainden doğrudan "From" kullanımını reddeder
+  if (emailPart.toLowerCase() !== gmailUser.toLowerCase()) {
+    const displayName = match
+      ? trimmed.replace(/<[^>]+>/, '').replace(/^["']|["']$/g, '').trim()
+      : 'C & R Studio';
+    return `${displayName || 'C & R Studio'} <${gmailUser}>`;
+  }
+
+  return trimmed;
 }
 
 export async function POST(request) {
@@ -114,17 +137,29 @@ export async function POST(request) {
       );
     }
 
-    if (!process.env.RESEND_API_KEY) {
-      console.error('RESEND_API_KEY eksik.');
+    const gmailUser = process.env.GMAIL_USER?.trim();
+    const gmailPass = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, '').trim();
+
+    if (!gmailUser || !gmailPass) {
+      console.error('GMAIL_USER veya GMAIL_APP_PASSWORD eksik.');
       return Response.json(
         { error: 'E-posta yapılandırması eksik.' },
         { status: 500 }
       );
     }
 
-    const resend = new Resend(process.env.RESEND_API_KEY);
-    const from =
-      process.env.EMAIL_FROM || 'C & R Studio <onboarding@resend.dev>';
+    const transporter = nodemailer.createTransport({
+      host: 'smtp.gmail.com',
+      port: 465,
+      secure: true,
+      auth: {
+        user: gmailUser,
+        pass: gmailPass,
+      },
+    });
+
+    const from = resolveFromAddress(gmailUser, process.env.EMAIL_FROM);
+    const salonEmail = (process.env.SALON_EMAIL || gmailUser).trim();
 
     const service = Array.isArray(appointment.services)
       ? appointment.services[0]
@@ -159,8 +194,9 @@ Not: ${appointment.notes || '-'}
     }
 
     // MÜŞTERİYE E-POSTA
-    const customerResult = await resend.emails.send(
-      {
+    let customerSent = false;
+    try {
+      await transporter.sendMail({
         from,
         to: user.email,
         subject: 'C & R Studio - Randevu Talebiniz Alındı',
@@ -184,24 +220,19 @@ C & R STUDIO
             <p>Onaylandığında tekrar bilgilendirileceksiniz.</p>
           </div>
         `,
-      },
-      {
-        idempotencyKey: `customer-booking-${appointment.id}`,
-      }
-    );
-
-    if (customerResult.error) {
-      console.error('Müşteri mail hatası:', customerResult.error);
+      });
+      customerSent = true;
+    } catch (customerError) {
+      console.error('Müşteri mail hatası:', customerError);
     }
 
     // SALON YÖNETİMİNE E-POSTA
     let salonSent = false;
-
-    if (process.env.SALON_EMAIL) {
-      const salonResult = await resend.emails.send(
-        {
+    if (salonEmail) {
+      try {
+        await transporter.sendMail({
           from,
-          to: process.env.SALON_EMAIL,
+          to: salonEmail,
           subject: 'Yeni Randevu Talebi - C & R Studio',
           text: `
 Yeni bir randevu oluşturuldu.
@@ -228,21 +259,15 @@ ${confirmUrl.toString()}
               </a>
             </div>
           `,
-        },
-        {
-          idempotencyKey: `salon-booking-${appointment.id}`,
-        }
-      );
-
-      if (salonResult.error) {
-        console.error('Salon mail hatası:', salonResult.error);
-      } else {
+        });
         salonSent = true;
+      } catch (salonError) {
+        console.error('Salon mail hatası:', salonError);
       }
     }
 
     return Response.json({
-      customerSent: !customerResult.error,
+      customerSent,
       salonSent,
     });
   } catch (error) {
